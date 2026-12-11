@@ -11,12 +11,20 @@ pickles play poker, chips on the table, one of them in a tiny hat.
 No words anywhere: the food tells the joke, and the big shapes read
 at thumbnail size. Writes exactly one file, ``/output/entry.png``
 (or ``$OUTPUT_PATH``), mode 0644.
+
+Standard library only, on purpose: the grader runs the entry in a
+stock ``python:3.13-slim`` container, which ships no Pillow (and no
+network to install it), so ``from PIL import Image`` fails there
+with ``ModuleNotFoundError`` and the run exits 1. This program
+therefore draws with a small pure-Python rasterizer below and writes
+its PNG with ``zlib`` (both stdlib), producing the same picture.
 """
 
 import math
 import os
 import random
-from PIL import Image, ImageDraw
+import struct
+import zlib
 
 SIZE = 1024
 OUTPUT = os.environ.get("OUTPUT_PATH", "/output/entry.png")
@@ -45,14 +53,370 @@ def blend(a, b, t):
     return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
 
-def radial_glow(draw_layer, centre, radius, colour, alpha):
-    """Lay a soft round glow onto an RGBA layer, brightest at centre."""
+def _split(color):
+    """A 3-tuple is opaque; a 4-tuple carries its alpha as the last item."""
+    if len(color) == 4:
+        return color[0], color[1], color[2], color[3]
+    return color[0], color[1], color[2], 255
+
+
+class Canvas:
+    """An RGB canvas (one flat bytearray) with Pillow-like drawing calls.
+
+    Boxes are inclusive, like Pillow's: ``[x0, y0, x1, y1]`` paints
+    pixels x0..x1 and y0..y1. Angles are degrees, 0 at 3 o'clock,
+    increasing clockwise, like Pillow's arc/pieslice.
+    """
+
+    def __init__(self, size, color=(0, 0, 0)):
+        self.size = size
+        self.px = bytearray(bytes(color) * (size * size))
+
+    # ------------------------------------------------------------ spans
+    def fill_span(self, x0, x1, y, r, g, b):
+        """Paint one solid horizontal run of pixels."""
+        size = self.size
+        if y < 0 or y >= size:
+            return
+        if x0 < 0:
+            x0 = 0
+        if x1 >= size:
+            x1 = size - 1
+        if x1 < x0:
+            return
+        n = x1 - x0 + 1
+        o = (y * size + x0) * 3
+        self.px[o:o + n * 3] = bytes((r, g, b)) * n
+
+    def blend_span(self, x0, x1, y, r, g, b, a):
+        """Paint one horizontal run, source-over blended at alpha a."""
+        if a <= 0:
+            return
+        if a >= 255:
+            self.fill_span(x0, x1, y, r, g, b)
+            return
+        size = self.size
+        if y < 0 or y >= size:
+            return
+        if x0 < 0:
+            x0 = 0
+        if x1 >= size:
+            x1 = size - 1
+        if x1 < x0:
+            return
+        px = self.px
+        inv = 255 - a
+        o = (y * size + x0) * 3
+        for _ in range(x1 - x0 + 1):
+            px[o] = (r * a + px[o] * inv) // 255
+            px[o + 1] = (g * a + px[o + 1] * inv) // 255
+            px[o + 2] = (b * a + px[o + 2] * inv) // 255
+            o += 3
+
+    def span(self, x0, x1, y, color):
+        """Paint one horizontal run.
+
+        A colour's alpha is dropped here, on purpose: Pillow draws
+        onto an RGBA image by *replacing* pixels, and this program's
+        canvas is converted to RGB at the end, so a translucent
+        colour painted straight onto the main image ends up opaque
+        in its RGB channels (the old Pillow render's bright white
+        droplets and solid pickle jar are exactly that). Real
+        blending happens only when a Layer is composited (below).
+        """
+        r, g, b, _a = _split(color)
+        self.fill_span(x0, x1, y, r, g, b)
+
+    # ------------------------------------------------------------ shapes
+    def rectangle(self, box, fill=None, outline=None, width=1):
+        """Fill and/or outline a box (inclusive coordinates)."""
+        x0, y0, x1, y1 = (int(round(v)) for v in box)
+        if fill is not None:
+            r, g, b, a = _split(fill)
+            for y in range(max(0, y0), min(self.size, y1 + 1)):
+                if a >= 255:
+                    self.fill_span(x0, x1, y, r, g, b)
+                else:
+                    self.blend_span(x0, x1, y, r, g, b, a)
+        if outline is not None:
+            # top / bottom / left / right bands, solid or blended
+            for y in range(y0, y0 + width):
+                self.span(x0, x1, y, outline)
+            for y in range(y1 - width + 1, y1 + 1):
+                self.span(x0, x1, y, outline)
+            for y in range(y0 + width, y1 - width + 1):
+                self.span(x0, x0 + width - 1, y, outline)
+                self.span(x1 - width + 1, x1, y, outline)
+
+    def ellipse(self, box, fill=None, outline=None, width=1):
+        """Fill and/or outline an ellipse inscribed in a box."""
+        x0, y0, x1, y1 = (float(v) for v in box)
+        cx = (x0 + x1) / 2.0
+        cy = (y0 + y1) / 2.0
+        rx = (x1 - x0) / 2.0
+        ry = (y1 - y0) / 2.0
+        if rx <= 0 or ry <= 0:
+            return
+        size = self.size
+        ya = max(0, int(math.ceil(cy - ry)))
+        yb = min(size - 1, int(math.floor(cy + ry)))
+        irx = rx - width
+        iry = ry - width
+        for y in range(ya, yb + 1):
+            t = 1.0 - ((y - cy) / ry) ** 2
+            if t < 0:
+                continue
+            dx = rx * math.sqrt(t)
+            ex0 = int(math.ceil(cx - dx))
+            ex1 = int(math.floor(cx + dx))
+            if fill is not None:
+                self.span(ex0, ex1, y, fill)
+            elif outline is not None:
+                if irx <= 0 or iry <= 0:
+                    self.span(ex0, ex1, y, outline)
+                else:
+                    ti = 1.0 - ((y - cy) / iry) ** 2
+                    if ti < 0:
+                        self.span(ex0, ex1, y, outline)
+                    else:
+                        dix = irx * math.sqrt(ti)
+                        ix0 = int(math.ceil(cx - dix))
+                        ix1 = int(math.floor(cx + dix))
+                        self.span(ex0, ix0 - 1, y, outline)
+                        self.span(ix1 + 1, ex1, y, outline)
+        if fill is not None and outline is not None:
+            # outline ring over the filled ellipse
+            for y in range(ya, yb + 1):
+                t = 1.0 - ((y - cy) / ry) ** 2
+                if t < 0:
+                    continue
+                dx = rx * math.sqrt(t)
+                ex0 = int(math.ceil(cx - dx))
+                ex1 = int(math.floor(cx + dx))
+                if irx <= 0 or iry <= 0:
+                    continue
+                ti = 1.0 - ((y - cy) / iry) ** 2
+                if ti < 0:
+                    self.span(ex0, ex1, y, outline)
+                else:
+                    dix = irx * math.sqrt(ti)
+                    ix0 = int(math.ceil(cx - dix))
+                    ix1 = int(math.floor(cx + dix))
+                    self.span(ex0, ix0 - 1, y, outline)
+                    self.span(ix1 + 1, ex1, y, outline)
+
+    def polygon(self, points, fill=None, outline=None):
+        """Fill a polygon (scanline fill); points are (x, y) pairs."""
+        pts = [(int(round(x)), int(round(y))) for x, y in points]
+        if len(pts) < 3:
+            return
+        size = self.size
+        ys = [p[1] for p in pts]
+        ya = max(0, min(ys))
+        yb = min(size - 1, max(ys))
+        n = len(pts)
+        for y in range(ya, yb + 1):
+            xs = []
+            for i in range(n):
+                x0, y0 = pts[i]
+                x1, y1 = pts[(i + 1) % n]
+                if (y0 <= y < y1) or (y1 <= y < y0):
+                    t = (y - y0) / (y1 - y0)
+                    xs.append(x0 + t * (x1 - x0))
+            xs.sort()
+            for k in range(0, len(xs) - 1, 2):
+                if fill is not None:
+                    self.span(int(math.ceil(xs[k])), int(math.floor(xs[k + 1])), y, fill)
+        if outline is not None:
+            self.line(pts + [pts[0]], fill=outline, width=1)
+
+    def line(self, points, fill=None, width=1):
+        """Draw a polyline; thick segments are quads with round ends."""
+        pts = [(float(x), float(y)) for x, y in points]
+        if fill is None:
+            return
+        if width <= 1:
+            for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+                self._thin_line(int(round(x0)), int(round(y0)),
+                                int(round(x1)), int(round(y1)), fill)
+            return
+        r = width / 2.0
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            dx, dy = x1 - x0, y1 - y0
+            leng = math.hypot(dx, dy)
+            if leng == 0:
+                self.ellipse([x0 - r, y0 - r, x0 + r, y0 + r], fill=fill)
+                continue
+            nx, ny = -dy / leng * r, dx / leng * r
+            self.polygon([(x0 + nx, y0 + ny), (x1 + nx, y1 + ny),
+                          (x1 - nx, y1 - ny), (x0 - nx, y0 - ny)], fill=fill)
+            self.ellipse([x0 - r, y0 - r, x0 + r, y0 + r], fill=fill)
+            self.ellipse([x1 - r, y1 - r, x1 + r, y1 + r], fill=fill)
+
+    def _thin_line(self, x0, y0, x1, y1, color):
+        """One-pixel Bresenham line."""
+        dx = abs(x1 - x0)
+        dy = -abs(y1 - y0)
+        sx = 1 if x0 < x1 else -1
+        sy = 1 if y0 < y1 else -1
+        err = dx + dy
+        while True:
+            self.span(x0, x0, y0, color)
+            if x0 == x1 and y0 == y1:
+                break
+            e2 = 2 * err
+            if e2 >= dy:
+                err += dy
+                x0 += sx
+            if e2 <= dx:
+                err += dx
+                y0 += sy
+
+    def arc(self, box, start, end, fill=None, width=1):
+        """Draw an arc; angles in degrees, 0 at 3 o'clock, clockwise."""
+        if fill is None:
+            return
+        x0, y0, x1, y1 = (float(v) for v in box)
+        cx = (x0 + x1) / 2.0
+        cy = (y0 + y1) / 2.0
+        rx = (x1 - x0) / 2.0
+        ry = (y1 - y0) / 2.0
+        if end < start:
+            end += 360
+        span = end - start
+        steps = max(8, int(span / 3) + 1)
+        r = max(1.0, width / 2.0)
+        for i in range(steps + 1):
+            a = math.radians(start + span * i / steps)
+            px = cx + rx * math.cos(a)
+            py = cy + ry * math.sin(a)
+            self.ellipse([px - r, py - r, px + r, py + r], fill=fill)
+
+    def pieslice(self, box, start, end, fill=None):
+        """Fill a pie slice; same angle convention as arc()."""
+        if fill is None:
+            return
+        x0, y0, x1, y1 = (float(v) for v in box)
+        cx = (x0 + x1) / 2.0
+        cy = (y0 + y1) / 2.0
+        rx = (x1 - x0) / 2.0
+        ry = (y1 - y0) / 2.0
+        if end < start:
+            end += 360
+        span = end - start
+        steps = max(8, int(span / 3) + 1)
+        pts = [(cx, cy)]
+        for i in range(steps + 1):
+            a = math.radians(start + span * i / steps)
+            pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+        self.polygon(pts, fill=fill)
+
+    def _rr_span(self, x0, y0, x1, y1, radius, y):
+        """Inclusive x-span of a rounded rectangle's row y, or None."""
+        cx0 = x0 + radius
+        cx1 = x1 - radius
+        cy0 = y0 + radius
+        cy1 = y1 - radius
+        if y < cy0:
+            dy = cy0 - y
+            if dy > radius:
+                return None
+            dx = math.sqrt(radius * radius - dy * dy)
+            return (int(math.ceil(cx0 - dx)), int(math.floor(cx1 + dx)))
+        if y > cy1:
+            dy = y - cy1
+            if dy > radius:
+                return None
+            dx = math.sqrt(radius * radius - dy * dy)
+            return (int(math.ceil(cx0 - dx)), int(math.floor(cx1 + dx)))
+        return (x0, x1)
+
+    def rounded_rectangle(self, box, radius=0, fill=None, outline=None, width=1):
+        """Fill and/or outline a rounded rectangle."""
+        x0, y0, x1, y1 = (int(round(v)) for v in box)
+        radius = max(0, min(radius, (x1 - x0) // 2, (y1 - y0) // 2))
+        size = self.size
+        ya = max(0, y0)
+        yb = min(size - 1, y1)
+        for y in range(ya, yb + 1):
+            sp = self._rr_span(x0, y0, x1, y1, radius, y)
+            if sp is None:
+                continue
+            if fill is not None:
+                self.span(sp[0], sp[1], y, fill)
+            if outline is not None:
+                ir = max(0, radius - width)
+                isp = self._rr_span(x0 + width, y0 + width, x1 - width,
+                                    y1 - width, ir, y)
+                if isp is None:
+                    self.span(sp[0], sp[1], y, outline)
+                else:
+                    self.span(sp[0], isp[0] - 1, y, outline)
+                    self.span(isp[1] + 1, sp[1], y, outline)
+
+
+class Layer(Canvas):
+    """A transparent RGBA layer, like Pillow's RGBA scratch images.
+
+    Drawing on it *replaces* pixels (Pillow's ImageDraw behaviour on
+    an RGBA image), and ``composite_onto`` blends the whole layer over
+    an RGB canvas in one source-over pass -- the same two steps the
+    old Pillow code did with a scratch image + ``alpha_composite``.
+    """
+
+    def __init__(self, size):
+        self.size = size
+        self.px = bytearray(size * size * 4)
+
+    def fill_span(self, x0, x1, y, r, g, b, a=255):
+        """Paint one solid RGBA run of pixels, replacing what was there."""
+        size = self.size
+        if y < 0 or y >= size:
+            return
+        if x0 < 0:
+            x0 = 0
+        if x1 >= size:
+            x1 = size - 1
+        if x1 < x0:
+            return
+        n = x1 - x0 + 1
+        o = (y * size + x0) * 4
+        self.px[o:o + n * 4] = bytes((r, g, b, a)) * n
+
+    def span(self, x0, x1, y, color):
+        """Paint one horizontal run, replacing pixels with the RGBA colour."""
+        r, g, b, a = _split(color)
+        self.fill_span(x0, x1, y, r, g, b, a)
+
+    def composite_onto(self, canvas):
+        """Source-over blend this layer onto an RGB canvas."""
+        spx = self.px
+        dpx = canvas.px
+        for i in range(self.size * self.size):
+            a = spx[i * 4 + 3]
+            if a == 0:
+                continue
+            o = i * 3
+            q = i * 4
+            if a == 255:
+                dpx[o] = spx[q]
+                dpx[o + 1] = spx[q + 1]
+                dpx[o + 2] = spx[q + 2]
+            else:
+                inv = 255 - a
+                dpx[o] = (spx[q] * a + dpx[o] * inv) // 255
+                dpx[o + 1] = (spx[q + 1] * a + dpx[o + 1] * inv) // 255
+                dpx[o + 2] = (spx[q + 2] * a + dpx[o + 2] * inv) // 255
+
+
+def radial_glow(canvas, centre, radius, colour, alpha):
+    """Lay a soft round glow onto a layer, brightest at centre."""
     cx, cy = centre
     steps = 24
     for i in range(steps, 0, -1):
         r = radius * i / steps
         a = int(alpha * (1 - i / steps) ** 2)
-        draw_layer.ellipse(
+        canvas.ellipse(
             [cx - r, cy - r, cx + r, cy + r],
             fill=colour + (a,),
         )
@@ -68,7 +432,7 @@ def paint_wall(d, box):
 
 def paint_backdrop(base):
     """Paint the night kitchen behind the fridge, then its lit interior."""
-    d = ImageDraw.Draw(base)
+    d = base
     d.rectangle([0, 0, SIZE, SIZE], fill=NIGHT)
     # faint moonlit tiles behind the fridge
     for y in range(0, SIZE, 128):
@@ -77,12 +441,10 @@ def paint_backdrop(base):
         d.line([(x, 0), (x, SIZE)], fill=(13, 19, 34), width=3)
     box = (118, 86, 906, 946)
     paint_wall(d, box)
-    # warm halo from the bulb
-    halo = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    radial_glow(
-        ImageDraw.Draw(halo), (512, 128), 330, (255, 214, 130), 110
-    )
-    base.alpha_composite(halo)
+    # warm halo from the bulb, on its own layer like the old code
+    halo = Layer(SIZE)
+    radial_glow(halo, (512, 128), 330, (255, 214, 130), 110)
+    halo.composite_onto(base)
     return box
 
 
@@ -150,7 +512,11 @@ def paint_bulb_clock(d):
 
 
 def paint_milk_guard(d):
-    """Top shelf, right: the milk carton on guard duty."""
+    """Top shelf, right: the milk carton on guard duty.
+
+    Returns the flashlight beam polygon; the caller paints it after
+    the carton so the beam lies over the shelf, as before.
+    """
     x0, y0 = 640, 176
     # body
     d.polygon([(x0, y0 + 140), (x0 + 96, y0 + 140), (x0 + 96, y0 + 34),
@@ -162,18 +528,14 @@ def paint_milk_guard(d):
     # tiny helmet (a bottle cap)
     d.pieslice([x0 + 18, y0 - 16, x0 + 78, y0 + 14], 180, 360, fill=(150, 160, 175))
     d.line([(x0 + 18, y0 - 1), (x0 + 78, y0 - 1)], fill=(110, 120, 135), width=3)
-    # flashlight beam sweeping left across the shelf
-    beam = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    bd = ImageDraw.Draw(beam)
-    bd.polygon([(x0 - 6, y0 + 118), (x0 - 6, y0 + 132),
-                (430, y0 + 168), (430, y0 + 84)],
-               fill=(255, 244, 190, 70))
     # arm + torch
     d.line([(x0 + 4, y0 + 96), (x0 - 22, y0 + 112)], fill=(30, 32, 40), width=7)
     d.rounded_rectangle([x0 - 40, y0 + 104, x0 - 14, y0 + 124], radius=6,
                         fill=(70, 74, 88))
     d.ellipse([x0 - 44, y0 + 108, x0 - 34, y0 + 120], fill=(255, 250, 200))
-    return beam
+    # flashlight beam sweeping left across the shelf
+    return [(x0 - 6, y0 + 118), (x0 - 6, y0 + 132),
+            (430, y0 + 168), (430, y0 + 84)]
 
 
 def paint_cake(d):
@@ -292,41 +654,69 @@ def paint_vignette(base):
     """Darken the corners so the bulb-lit middle pops at thumbnail size.
 
     Concentric outlines, darkest at the outer edge and fading to
-    transparent toward the middle of the frame.
+    transparent toward the middle of the frame. Drawn on their own
+    layer, like the old code, then composited once.
     """
-    shade = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(shade)
+    shade = Layer(SIZE)
     for i in range(60):
         a = int(150 * (1 - i / 60) ** 2)
-        sd.rounded_rectangle([i * 4, i * 4, SIZE - i * 4, SIZE - i * 4],
-                             radius=40, outline=(4, 6, 12, a), width=5)
-    base.alpha_composite(shade)
+        shade.rounded_rectangle([i * 4, i * 4, SIZE - i * 4, SIZE - i * 4],
+                                radius=40, outline=(4, 6, 12, a), width=5)
+    shade.composite_onto(base)
 
 
-def compose() -> Image.Image:
+def compose():
     """Assemble the whole fridge-night frame, shelf by shelf, and return it."""
-    img = Image.new("RGBA", (SIZE, SIZE), NIGHT + (255,))
+    img = Canvas(SIZE, NIGHT)
     box = paint_backdrop(img)
-    d = ImageDraw.Draw(img)
-    paint_bulb_clock(d)
-    paint_cake(d)
-    beam = paint_milk_guard(d)
-    img.alpha_composite(beam)
-    d = ImageDraw.Draw(img)
-    paint_shelf(d, 330, box)
-    paint_meeting(d)
-    paint_shelf(d, 640, box)
-    paint_poker(d)
-    paint_shelf(d, 830, box)
+    paint_bulb_clock(img)
+    paint_cake(img)
+    beam = paint_milk_guard(img)
+    beam_layer = Layer(SIZE)
+    beam_layer.polygon(beam, fill=(255, 244, 190, 70))
+    beam_layer.composite_onto(img)
+    paint_shelf(img, 330, box)
+    paint_meeting(img)
+    paint_shelf(img, 640, box)
+    paint_poker(img)
+    paint_shelf(img, 830, box)
     # crisper drawer: dark, only a carrot nose peeking out
-    d.rounded_rectangle([170, 856, 854, 930], radius=16,
-                        fill=(40, 52, 72), outline=(70, 84, 116), width=3)
-    d.polygon([(300, 856), (330, 856), (318, 826)], fill=(240, 130, 40))
-    d.polygon([(312, 828), (318, 808), (324, 828)], fill=(90, 160, 70))
-    paint_droplets(d, box)
-    paint_frame(d, box)
+    img.rounded_rectangle([170, 856, 854, 930], radius=16,
+                          fill=(40, 52, 72), outline=(70, 84, 116), width=3)
+    img.polygon([(300, 856), (330, 856), (318, 826)], fill=(240, 130, 40))
+    img.polygon([(312, 828), (318, 808), (324, 828)], fill=(90, 160, 70))
+    paint_droplets(img, box)
+    paint_frame(img, box)
     paint_vignette(img)
-    return img.convert("RGB")
+    return img
+
+
+def _png_chunk(kind, data):
+    """One PNG chunk: length, type, data, CRC32."""
+    return (struct.pack(">I", len(data)) + kind + data +
+            struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+
+def write_png(canvas, path):
+    """Write the canvas as a deterministic 1024x1024 RGB PNG.
+
+    Filter 0 (None) on every scanline: the image is mostly flat
+    colour and smooth gradients, so zlib still packs it far under
+    the 1 MiB cap, and the bytes are identical on every run.
+    """
+    size = canvas.size
+    px = canvas.px
+    raw = bytearray()
+    row_len = size * 3
+    for y in range(size):
+        raw.append(0)
+        raw += px[y * row_len:(y + 1) * row_len]
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    png = (b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) +
+           _png_chunk(b"IDAT", zlib.compress(bytes(raw), 6)) +
+           _png_chunk(b"IEND", b""))
+    with open(path, "wb") as f:
+        f.write(png)
 
 
 def main():
@@ -338,7 +728,7 @@ def main():
         if os.path.isfile(path):
             os.remove(path)
     img = compose()
-    img.save(OUTPUT, format="PNG")
+    write_png(img, OUTPUT)
     os.chmod(OUTPUT, 0o644)
     print(f"wrote {OUTPUT} ({os.path.getsize(OUTPUT)} bytes)")
 
